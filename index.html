@@ -898,10 +898,9 @@ function entryCount(){ return s.players.reduce(function(t,p){ return t+pEntries(
 function divFull(d){ return !!(CFG&&CFG.capacity&&CFG.capacity.full&&CFG.capacity.full[d]===true); }
 /* PBSF Registrar's wording (2026-11-05, t4524): why it is full, that places do open, what
    paying does, and what happens if none opens. "Registration fee", not "full refund": an
-   unplaced child gets their own fee back, and the processing fee only when nobody in the
-   registration got a place (D12), so "full" would overpromise to a family with a placed
-   sibling. The date is Opening Day, backfillUntil; without it (an older backend) the
-   sentence still reads. */
+   unplaced child gets their own registration fee back and the processing fee is kept
+   (D12, reversed 2026-11-05). The date is Opening Day, backfillUntil; without it (an
+   older backend) the sentence still reads. */
 function fullNotice(p,d){
   var dv=esc(divLabel(d)), f=p.first?esc(p.first):'';
   return '<div class="fullmsg"><b>'+dv+' is full</b> because of the field space we have this '+
@@ -1002,14 +1001,49 @@ function entryLines(){
 /* The tier is resolved server-side; the client only reports it. tierEndsAtLabel is
    preformatted by the server because a browser would render the -07:00 offset in its
    own timezone and show an out-of-state family the wrong deadline. */
-function tierNote(){
+function tierNote(es){
   if(!CFG) return '';
   if(CFG.tier==='early') return '<div class="frow"><span class="rl">Early bird</span>'+
     '<span style="color:var(--ok);font-weight:700">saves $'+Math.abs(CFG.tierAdjust)+
     (CFG.tierEndsAtLabel?' &middot; ends '+CFG.tierEndsAtLabel:'')+'</span></div>';
-  if(CFG.tier==='late') return '<div class="frow"><span class="rl">Late registration</span>'+
-    '<span style="color:var(--warn);font-weight:700">+$'+CFG.tierAdjust+'</span></div>';
+  if(CFG.tier==='late'){
+    /* A held division (tierHolds: Shetland and 6U through Dec 31) is still at standard,
+       so the late row shows only when one of THIS child's programs is late. */
+    var late=false, held=null;
+    for(var i=0;i<(es||[]).length;i++){
+      if(divTier(es[i].division)==='late') late=true;
+      else if(!held) held=holdFor(es[i].division);
+    }
+    if(late) return '<div class="frow"><span class="rl">Late registration</span>'+
+      '<span style="color:var(--warn);font-weight:700">+$'+CFG.tierAdjust+'</span></div>';
+    if(held&&held.untilLabel) return '<div class="frow"><span class="rl">Standard pricing</span>'+
+      '<span style="color:var(--ok);font-weight:700">through '+esc(held.untilLabel)+'</span></div>';
+  }
   return '';
+}
+/* The tier a division is priced at now: the server's divisionTiers, else the
+   registration-wide tier (an older backend sends no divisionTiers). */
+function divTier(d){
+  return (CFG&&CFG.divisionTiers&&CFG.divisionTiers[d])||(CFG?CFG.tier:null);
+}
+/* The tier hold covering a division, from the server's list, or null. */
+function holdFor(d){
+  var hs=(CFG&&CFG.tierHolds)||[];
+  for(var i=0;i<hs.length;i++) if(hs[i]&&(hs[i].divisions||[]).indexOf(d)>=0) return hs[i];
+  return null;
+}
+/* " Shetland and 6U stay at standard pricing through Thursday, December 31." -- one
+   sentence per standard hold the server still lists, or ''. */
+function holdSentence(){
+  var hs=(CFG&&CFG.tierHolds)||[], out='';
+  for(var i=0;i<hs.length;i++){
+    var h=hs[i];
+    if(!h||h.tier!=='standard'||!h.untilLabel||!(h.divisions||[]).length) continue;
+    out+=' '+h.divisions.map(function(d){ return esc(divLabel(d)); }).join(' and ')+
+      ' stay'+(h.divisions.length===1?'s':'')+' at standard pricing through <b>'+
+      esc(h.untilLabel)+'</b>.';
+  }
+  return out;
 }
 /* $5,000, matching MAX_DONATION_CENTS in Pricing.gs. test/donation.test.js asserts the
    two agree -- this is a second copy of a server rule, which is exactly the shape that
@@ -1274,7 +1308,7 @@ function playerFeeRows(p){
        Lives in the fee box because that is what wirePrograms repaints in place. */
     if(divFull(es[k].division)) h+=fullNotice(p,es[k].division);
   }
-  return es.length?h+tierNote():'<div class="help">Pick at least one program.</div>';
+  return es.length?h+tierNote(es):'<div class="help">Pick at least one program.</div>';
 }
 function paintPlayerFee(i){
   var box=document.getElementById('pfee_'+i);
@@ -1683,8 +1717,10 @@ var TIER_ORDER={early:0,standard:1,late:2};
 function coverCols(){
   return (CFG&&CFG.tier==='late') ? ['standard','late'] : ['early','standard'];
 }
-function colClass(name){
-  var tier=CFG?CFG.tier:null;
+function colClass(name,d){
+  /* Per division: a held division (Shetland, 6U through Dec 31) marks its OWN tier as
+     the one in force, so its late price is upcoming, not current. */
+  var tier=d?divTier(d):(CFG?CFG.tier:null);
   if(name===tier) return ' now';
   return (TIER_ORDER[name]<TIER_ORDER[tier]) ? ' past' : '';
 }
@@ -1692,15 +1728,19 @@ function divTable(title,rows){
   var P=tierPrices(), cols=coverCols();
   var h='<div><p><b>'+title+'</b></p><table class="ptab"><thead><tr>'+
     '<th scope="col">Division</th><th scope="col">Grades</th>';
+  /* A table holding a held division (Shetland, 6U through Dec 31) has two columns in
+     force at once, so its headers mark neither: the cells say which price is current. */
+  var mixed=false;
+  for(var m=0;m<rows.length;m++) if(divTier(rows[m][0])!==(CFG?CFG.tier:null)) mixed=true;
   if(P) for(var c=0;c<cols.length;c++)
-    h+='<th scope="col" class="p'+colClass(cols[c])+'">'+TIER_LABELS[cols[c]]+'</th>';
+    h+='<th scope="col" class="p'+(mixed?'':colClass(cols[c]))+'">'+TIER_LABELS[cols[c]]+'</th>';
   h+='</tr></thead><tbody>';
   for(var i=0;i<rows.length;i++){
     var d=rows[i][0];   // the price KEY; the cell shows the family-facing label
     h+='<tr><td>'+divLabel(d)+'</td><td>'+rows[i][1]+'</td>';
     if(P) for(var c2=0;c2<cols.length;c2++){
       var p=(P[d]||{})[cols[c2]];
-      h+='<td class="p'+colClass(cols[c2])+'">'+(p!=null?'$'+p:'&mdash;')+'</td>';
+      h+='<td class="p'+colClass(cols[c2],d)+'">'+(p!=null?'$'+p:'&mdash;')+'</td>';
     }
     h+='</tr>';
   }
@@ -1717,11 +1757,12 @@ function tierFootnote(){
   var stdEnds=CFG.standardEndsAtLabel;
   if(CFG.tier==='standard')
     return '<p class="tnote">Early bird pricing has ended.'+
-           (stdEnds?' Standard pricing applies through <b>'+esc(stdEnds)+'</b>.':'')+'</p>';
+           (stdEnds?' Standard pricing applies through <b>'+esc(stdEnds)+'</b>.':'')+
+           holdSentence()+'</p>';
   if(CFG.tier==='late')
     return '<p class="tnote">Both deadlines have passed. Late registration'+
            (lateFee!=null?' adds $'+lateFee+' per player and':'')+
-           ' is at the registrar&rsquo;s discretion.</p>';
+           ' is at the registrar&rsquo;s discretion.'+holdSentence()+'</p>';
   return '<p class="tnote">Prices are per player. Early bird pricing is applied '+
          'automatically until the deadline below.</p>';
 }
@@ -1790,7 +1831,7 @@ function coverPage(){
   'next dollar, and shown before you pay.</p>':'')+
 
   '<p>Early Bird pricing, a <b>$'+disc+' discount</b>, ends <b>11:59pm '+ends+'</b>. '+
-  'The last day to register at standard pricing is <b>'+esc(stdEnds)+'</b>. '+
+  'The last day to register at standard pricing is <b>'+esc(stdEnds)+'</b>.'+holdSentence()+' '+
   'Registrations after that may be accepted at the registrar\'s discretion, with a '+
   '<b>$'+lateFee+' late fee</b>. Please also send an email to <a href="mailto:'+
   reg+'">'+reg+'</a> if you are trying to register after registration is closed.</p>'+
